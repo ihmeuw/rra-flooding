@@ -16,16 +16,17 @@ modeling_frame = gpd.read_parquet("/mnt/team/rapidresponse/pub/population-model/
 block_keys = modeling_frame["block_key"].unique()
 root = Path("/mnt/team/rapidresponse/pub/flooding/results/output/raw-results")
 
-hierarchies = ["lsae_1209", "gbd_2021"]
-# hierarchies = ["gbd_2021"]
+# hierarchies = ["lsae_1209", "lsae_1285", "gbd_2021"]
+hierarchies = ["gbd_2023"]
 models = ["ACCESS-CM2", "EC-Earth3", "INM-CM5-0", "MIROC6", "IPSL-CM6A-LR", "NorESM2-MM", "MRI-ESM2-0"]
 scenarios = ["ssp126", "ssp245", "ssp585"]
 
 VARIABLE_DICT = load_yaml_dictionary(YAML_PATH)
-
+ADJUSTMENT_INDICES = {"fldfrc": [0, 1, 2, 3, 4, 5]}  # indices into the full YAML to run
 
 # Jobmon setup
 user = getpass.getuser()
+queue = "all.q"  # Adjust this to your cluster's queue name if needed
 
 log_dir = Path(f"/mnt/share/homes/{user}/flood/")
 log_dir.mkdir(parents=True, exist_ok=True)
@@ -55,7 +56,7 @@ workflow.set_default_compute_resources_from_dict(
         "memory": "15G",
         "cores": 1,
         "runtime": "60m",
-        "queue": "all.q",
+        "queue": queue,
         "project": project,
         "stdout": str(stdout_dir),
         "stderr": str(stderr_dir),
@@ -70,7 +71,7 @@ task_template = tool.get_task_template(
         "memory": "50G",
         "cores": 1,
         "runtime": "60m",
-        "queue": "all.q",
+        "queue": queue,
         "project": project,
         "stdout": str(stdout_dir),
         "stderr": str(stderr_dir),
@@ -96,7 +97,7 @@ aggregate_task_template = tool.get_task_template(
         "memory": "50G",
         "cores": 1,
         "runtime": "120m",
-        "queue": "all.q",
+        "queue": queue,
         "project": project,
         "stdout": str(stdout_dir),
         "stderr": str(stderr_dir),
@@ -118,9 +119,8 @@ tasks = []
 aggregation_tasks = {}
 # Add tasks
 tasks = []
-for variable in VARIABLE_DICT.keys():
-    num_adjustments = len(VARIABLE_DICT[variable])
-    for i in range(num_adjustments):
+for variable in ADJUSTMENT_INDICES.keys():
+    for i in ADJUSTMENT_INDICES[variable]:
         for hierarchy in hierarchies:
             for model in models:
                 for scenario in scenarios:
@@ -151,20 +151,22 @@ for variable in VARIABLE_DICT.keys():
 workflow.add_tasks(tasks + list(aggregation_tasks.values()))
 
 # ✅ Set dependencies AFTER tasks are in the workflow
-for hierarchy in hierarchies:
-    for scenario in scenarios:
-        agg_key = (variable, i, hierarchy, scenario)
-        if agg_key in aggregation_tasks:
-            agg_task = aggregation_tasks[agg_key]
-            
-            # Get all pixel tasks that match the same hierarchy, scenario, and variant
-            pixel_tasks = workflow.get_tasks_by_node_args(
-                "hierarchy_generation", variable = variable, adjustment_num=i, hierarchy=hierarchy, scenario=scenario
-            )
-            
-            # Add dependency: aggregation should wait for all matching pixel tasks
-            for pixel_task in pixel_tasks:
-                agg_task.add_upstream(pixel_task)
+for variable in ADJUSTMENT_INDICES.keys():
+    for i in ADJUSTMENT_INDICES[variable]:
+        for hierarchy in hierarchies:
+            for scenario in scenarios:
+                agg_key = (variable, i, hierarchy, scenario)
+                if agg_key in aggregation_tasks:
+                    agg_task = aggregation_tasks[agg_key]
+                    
+                    # Get all pixel tasks that match the same hierarchy, scenario, and variant
+                    pixel_tasks = workflow.get_tasks_by_node_args(
+                        "hierarchy_generation", variable=variable, adjustment_num=i, hierarchy=hierarchy, scenario=scenario
+                    )
+                    
+                    # Add dependency: aggregation should wait for all matching pixel tasks
+                    for pixel_task in pixel_tasks:
+                        agg_task.add_upstream(pixel_task)
 
 print("✅ Tasks successfully added to workflow.")
 print(f"  - First-level tasks: {len(tasks)}")

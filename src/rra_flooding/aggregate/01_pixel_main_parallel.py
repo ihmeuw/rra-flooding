@@ -5,6 +5,7 @@ from pathlib import Path
 import geopandas as gpd # type: ignore
 from rra_flooding import constants as rfc
 from rra_flooding.helper_functions import load_yaml_dictionary
+from rra_flooding.aggregate.block_utils import blocks_with_shapefile_intersections
 
 # Script directory
 SCRIPT_ROOT = rfc.REPO_ROOT / "rra-flooding" / "src" / "rra_flooding" / "aggregate"
@@ -12,16 +13,19 @@ BASE_PATH = rfc.MODEL_ROOT / "output"
 YAML_PATH = rfc.REPO_ROOT / "rra-flooding" / "src" / "rra_flooding" / "VARIABLE_DICT.yaml"
 
 
-modeling_frame = gpd.read_parquet("/mnt/team/rapidresponse/pub/population-model/ihmepop_results/2025_03_22/modeling_frame.parquet")
+modeling_frame = gpd.read_parquet(rfc.MODELING_FRAME_PATH)
 block_keys = modeling_frame["block_key"].unique()
 root = Path("/mnt/team/rapidresponse/pub/flooding/results/output/raw-results")
 
-heirarchies = ["lsae_1209", "gbd_2021"]
-# heirarchies = ["lsae_1209"]
+# hierarchies = ["lsae_1209", "lsae_1285", "gbd_2021"]
+hierarchies = ["gbd_2023"]
 models = ["ACCESS-CM2", "EC-Earth3", "INM-CM5-0", "MIROC6", "IPSL-CM6A-LR", "NorESM2-MM", "MRI-ESM2-0"]
 
 
 VARIABLE_DICT = load_yaml_dictionary(YAML_PATH)
+ADJUSTMENT_INDICES = {"fldfrc": [1]}  # which YAML indices to run 
+ADJUSTMENT_INDICES = {"fldfrc": [0, 1, 2, 3, 4, 5]}  # which YAML indices to run 
+
 
 # Jobmon setup
 user = getpass.getuser()
@@ -51,9 +55,9 @@ workflow = tool.create_workflow(
 workflow.set_default_compute_resources_from_dict(
     cluster_name="slurm",
     dictionary={
-        "memory": "15G",
+        "memory": "16G",
         "cores": 1,
-        "runtime": "60m",
+        "runtime": "25m",
         "queue": "all.q",
         "project": project,
         "stdout": str(stdout_dir),
@@ -66,9 +70,9 @@ task_template = tool.get_task_template(
     template_name="fld_pixel_generation",
     default_cluster_name="slurm",
     default_compute_resources={
-        "memory": "15G",
+        "memory": "16G",
         "cores": 1,
-        "runtime": "60m",
+        "runtime": "25m",
         "queue": "all.q",
         "project": project,
         "stdout": str(stdout_dir),
@@ -76,36 +80,44 @@ task_template = tool.get_task_template(
     },
     command_template=(
         "python {script_root}/pixel_main.py "
-        "--hiearchy {{hiearchy}} "
+        "--hierarchy {{hierarchy}} "
         "--model {{model}} "
         "--block_key {{block_key}} "
         "--variable {{variable}} "
         "--adjustment_num {{adjustment_num}} "
     ).format(script_root=SCRIPT_ROOT),
-    node_args=[ "hiearchy", "model", "block_key", "variable", "adjustment_num"],  # 👈 Include years in node_args
+    node_args=[ "hierarchy", "model", "block_key", "variable", "adjustment_num"],  # 👈 Include years in node_args
     task_args=[], # Only variation is task-specific
     op_args=[],
 )
 
 
+# Compute the set of intersecting blocks once per hierarchy. The result
+# is the same across variables/models/adjustments, so don't recompute
+# inside the inner loops.
+intersecting_by_hier = {
+    h: blocks_with_shapefile_intersections(h, modeling_frame)
+    for h in hierarchies
+}
+
 # Add tasks
 tasks = []
-for variable in VARIABLE_DICT.keys():
-    num_adjustments = len(VARIABLE_DICT[variable])
-    for i in range(num_adjustments):
-        for hiearchy in heirarchies:
+for variable in ADJUSTMENT_INDICES.keys():
+    for i in ADJUSTMENT_INDICES[variable]:
+        for hierarchy in hierarchies:
+            h_blocks = [b for b in block_keys if b in intersecting_by_hier[hierarchy]]
             for model in models:
-                for block_key in block_keys:
-                    # hier_model_block_file = root / hiearchy / model / block_key / "flood_fraction_sum_std" / "000.parquet"
+                for block_key in h_blocks:
+                    # hier_model_block_file = root / hierarchy / model / block_key / "flood_fraction_sum_std" / "000.parquet"
                     # if hier_model_block_file.exists():
                     #     continue
                     tasks.append(
                         task_template.create_task(
-                            hiearchy=hiearchy,
+                            hierarchy=hierarchy,
                             model=model,
                             block_key=block_key,
                             variable = variable,
-                            adjustment_num=i 
+                            adjustment_num=i
                         )
                     )
 

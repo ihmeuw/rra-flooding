@@ -17,6 +17,7 @@ from rra_tools.shell_tools import mkdir # type: ignore
 from rra_flooding.data import FloodingData
 from rra_flooding import constants as rfc
 from rra_flooding.helper_functions import parse_yaml_dictionary
+from rra_flooding.aggregate.block_utils import NearestResampler
 import argparse
 import yaml
 
@@ -24,7 +25,7 @@ parser = argparse.ArgumentParser(description="Run James code")
 
 # Define arguments
 parser.add_argument("--model", type=str, required=True, help="Model")
-parser.add_argument("--hiearchy", type=str, required=True, help="Hiearchy")
+parser.add_argument("--hierarchy", type=str, required=True, help="Hierarchy")
 parser.add_argument("--block_key", type=str, required=True, help="Block Key")
 parser.add_argument("--variable", type=str, required=True, help="Variable to process")
 parser.add_argument("--adjustment_num", type=int, required=True, help="Adjustment number")
@@ -33,7 +34,7 @@ parser.add_argument("--model_root", type=str, default=rfc.MODEL_ROOT, help="Root
 # Parse arguments
 args = parser.parse_args()
 
-hiearchy = args.hiearchy
+hierarchy = args.hierarchy
 block_key = args.block_key
 model = args.model
 variable = args.variable
@@ -153,7 +154,7 @@ def load_raking_shapes(full_aggregation_hierarchy: str, bounds: tuple[float, flo
         The shapes for the given hierarchy and bounds
     """
     root = Path("/mnt/team/rapidresponse/pub/population-model/admin-inputs/raking")
-    if full_aggregation_hierarchy == "gbd_2021":
+    if full_aggregation_hierarchy in ("gbd_2021", "gbd_2023"):
         shape_path = (
             root/ f"shapes_{full_aggregation_hierarchy}.parquet"
         )
@@ -276,15 +277,15 @@ def to_raster(
 
 def build_location_masks(
     block_key: str,
-    hiearchy: str,
+    hierarchy: str,
 ) -> tuple[dict[str, slice], dict[int, tuple[slice, slice, npt.NDArray[np.bool_]]]]:
-    pop_root = Path("/mnt/team/rapidresponse/pub/population-model/modeling/100m/models/2025_03_22.001/raked_predictions/2020q1")
+    pop_root = rfc.GRIDDED_POPULATION_BY_BLOCK_PATH / "raked_predictions" / "2020q1"
     pop_file = pop_root / f"{block_key}.tif"
 
     template = rt.load_raster(pop_file)
     template_bbox = get_bbox(template, "EPSG:4326")
     bounds = template_bbox.bounds
-    raking_shapes = load_raking_shapes(hiearchy, bounds=bounds)
+    raking_shapes = load_raking_shapes(hierarchy, bounds=bounds)
     raking_shapes = raking_shapes[raking_shapes.intersects(template_bbox)].to_crs(
         template.crs
     )
@@ -322,7 +323,7 @@ def build_location_masks(
 
 def pixel_main(
         block_key: str,
-        hiearchy: str,
+        hierarchy: str,
         model: str,
 ):
     years = list(range(1970, 2101))
@@ -330,7 +331,16 @@ def pixel_main(
     scenarios = ["ssp126", "ssp245", "ssp585"]
     
 
-    climate_slice, bounds_map = build_location_masks(block_key, hiearchy)
+    climate_slice, bounds_map = build_location_masks(block_key, hierarchy)
+
+    # Cached source→destination index map. Built lazily on the first inner
+    # iteration once we have both a climate slice (for src lat/lon coords)
+    # and a pop raster (for the destination template). Reused for every
+    # subsequent (measure, scenario, year) since climate_slice is fixed at
+    # task start and pop_raster geometry is constant per block_key.
+    resampler: NearestResampler | None = None
+    template_transform = None
+    template_shape: tuple[int, int] | None = None
 
     result_records = []
     for measure, scenario,  in itertools.product(measures, scenarios):
@@ -346,23 +356,28 @@ def pixel_main(
         ds = ds.sel(**climate_slice)  # type: ignore[arg-type]
         for year in years:
             # Load population data and grab the underlying ndarray (we don't want the metadata)
-            pop_root = Path("/mnt/team/rapidresponse/pub/population-model/modeling/100m/models/2025_02_19.001/raked_predictions")
+            pop_root = rfc.GRIDDED_POPULATION_BY_BLOCK_PATH / "raked_predictions"
             pop_file = pop_root / f"{year}q1" / f"{block_key}.tif"
             pop_raster = rt.load_raster(pop_file)
             pop_arr = pop_raster._ndarray  # noqa: SLF001
 
-            # Pull out and rasterize the climate data for the current year
-            clim_arr = (
-                to_raster(  # noqa: SLF001
-                    ds.sel(year=year)["value"],
-                    no_data_value=np.nan,
-                    lat_col="latitude",
-                    lon_col="longitude",
+            if resampler is None:
+                resampler = NearestResampler.build(
+                    src_lats=ds["latitude"].values,
+                    src_lons=ds["longitude"].values,
+                    src_crs="EPSG:4326",
+                    dst_template=pop_raster,
                 )
-                .resample_to(pop_raster, "nearest")
-                .astype(np.float32)
-                ._ndarray
-            )
+                template_transform = pop_raster.transform
+                template_shape = pop_arr.shape
+            else:
+                # Pop raster values change year-to-year but the grid must
+                # stay constant for the cached index map to remain valid.
+                # Cheap guard against silent drift.
+                assert pop_raster.transform == template_transform
+                assert pop_arr.shape == template_shape
+
+            clim_arr = resampler.apply(ds.sel(year=year)["value"].values)
 
             weighted_clim_arr = pop_arr * clim_arr  # type: ignore[operator]
 
@@ -388,7 +403,7 @@ def pixel_main(
         ],
     ).sort_values(by=["location_id", "year_id"])
     save_root = Path("/mnt/team/rapidresponse/pub/flooding/results/output/raw-results")
-    save_path = save_root / hiearchy / model/ block_key / summary_variable
+    save_path = save_root / hierarchy / model/ block_key / summary_variable
     mkdir(save_path, parents=True, exist_ok=True)
     filename = "000.parquet"
     results.to_parquet(
@@ -401,4 +416,4 @@ def pixel_main(
 
 
 # Call the function with parsed arguments
-pixel_main(block_key, hiearchy, model)
+pixel_main(block_key, hierarchy, model)

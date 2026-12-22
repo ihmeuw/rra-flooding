@@ -8,6 +8,7 @@ import argparse
 from rra_flooding.data import FloodingData
 from rra_flooding import constants as rfc
 from rra_flooding.helper_functions import parse_yaml_dictionary
+from rra_flooding.aggregate.block_utils import blocks_with_shapefile_intersections
 import yaml
 
 parser = argparse.ArgumentParser(description="Run James code")
@@ -38,8 +39,13 @@ HIERARCHY_MAP = {
     "gbd_2021": [
         "gbd_2021",
         "fhs_2021",
-    ],  # GBD pixel hierarchy maps to GBD and FHS locations
+    ],
+    "gbd_2023": [
+        "gbd_2023",
+        "fhs_2023",
+    ],   # GBD pixel hierarchy maps to GBD and FHS locations
     "lsae_1209": ["lsae_1209"],  # LSAE pixel hierarchy maps to LSAE locations
+    "lsae_1285": ["lsae_1285"],  # LSAE pixel hierarchy maps to LSAE locations
 }
 
 def aggregate_climate_to_hierarchy(
@@ -122,7 +128,7 @@ def load_subset_hierarchy(subset_hierarchy: str) -> pd.DataFrame:
         The hierarchy data with parent-child relationships
     """
     root = Path("/mnt/team/rapidresponse/pub/population-model/admin-inputs/raking")
-    allowed_hierarchies = ["gbd_2021", "fhs_2021", "lsae_1209", "lsae_1285"]
+    allowed_hierarchies = ["gbd_2021", "gbd_2023", "fhs_2021", "fhs_2023", "lsae_1209", "lsae_1285"]
     if subset_hierarchy not in allowed_hierarchies:
         msg = f"Unknown admin hierarchy: {subset_hierarchy}"
         raise ValueError(msg)
@@ -170,9 +176,13 @@ def hierarchy_main(
     # Load hierarchy data for aggregation
     hierarchy_df = pd.read_parquet(f"/mnt/team/rapidresponse/pub/population-model/admin-inputs/raking/gbd-inputs/hierarchy_{hierarchy}.parquet")
 
-    # Get all block keys
-    modeling_frame = gpd.read_parquet("/mnt/team/rapidresponse/pub/population-model/ihmepop_results/2025_03_22/modeling_frame.parquet")
+    # Get all block keys, then keep only those that intersect the
+    # hierarchy's shapefile — the rest never had raw-results written
+    # because the pixel launcher pruned them at submission time.
+    modeling_frame = gpd.read_parquet(rfc.MODELING_FRAME_PATH)
     block_keys = modeling_frame.block_key.unique()
+    intersecting = blocks_with_shapefile_intersections(hierarchy, modeling_frame)
+    block_keys = [b for b in block_keys if b in intersecting]
 
     DRAWS = [f"{d:>03}" for d in range(1)]
 
@@ -234,9 +244,11 @@ def hierarchy_main(
             pop_df,
         )
 
-        # Save results for the subset hierarchy
+        # Save results for the subset hierarchy under a versioned subfolder.
+        # All per-model hierarchy parquets, the model-mean output, and the
+        # population sidecar share this RUN_DATE-keyed directory.
         subset_results_path = (
-            root / subset_hierarchy 
+            root / subset_hierarchy / rfc.RUN_DATE
         )
         filename = f"{summary_variable}_{scenario}_{model}_{variant}.parquet" 
         mkdir(subset_results_path, parents=True, exist_ok=True)

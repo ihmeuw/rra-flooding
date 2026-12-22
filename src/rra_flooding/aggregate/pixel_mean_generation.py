@@ -30,8 +30,13 @@ HIERARCHY_MAP = {
     "gbd_2021": [
         "gbd_2021",
         "fhs_2021",
-    ],  # GBD pixel hierarchy maps to GBD and FHS locations
+    ],
+    "gbd_2023": [
+        "gbd_2023",
+        "fhs_2023",
+    ], 
     "lsae_1209": ["lsae_1209"],  # LSAE pixel hierarchy maps to LSAE locations
+    "lsae_1285": ["lsae_1285"],  # LSAE pixel hierarchy maps to LSAE locations
 }
 
 
@@ -39,7 +44,10 @@ variable_dict = parse_yaml_dictionary(variable, adjustment_num)
 summary_variable = variable_dict['summary_variable']
 
 def create_mean_results(hierarchy: str, scenario: str, variant: str) -> None:
-    root = Path("/mnt/team/rapidresponse/pub/flooding/results/output/") / hierarchy
+    # Per-model parquets to read AND the mean parquet to write all live
+    # under the versioned <output>/<hierarchy>/<RUN_DATE>/ subfolder,
+    # matching pixel_hierarchy.py's save path.
+    root = Path("/mnt/team/rapidresponse/pub/flooding/results/output/") / hierarchy / rfc.RUN_DATE
     models = [
         "ACCESS-CM2", "EC-Earth3", "INM-CM5-0", "MIROC6", 
         "IPSL-CM6A-LR", "NorESM2-MM", "MRI-ESM2-0",
