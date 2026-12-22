@@ -78,3 +78,6 @@ venv.bak/
 # IDEs
 .idea/
 notebooks/
+
+# Claude Code working files (local only)
+.claude/
